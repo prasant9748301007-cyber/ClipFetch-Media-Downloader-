@@ -623,3 +623,164 @@ def test_download_rejects_live_streams_and_invalid_format_id(monkeypatch, tmp_pa
                 "best/worst",
             )
         )
+
+
+def test_yt_dlp_download_uses_speed_and_buffering_options(monkeypatch, tmp_path):
+    monkeypatch.setattr(service, "validate_public_host", lambda url: None)
+    monkeypatch.setattr(
+        service,
+        "get_egress_proxy_options",
+        lambda: {"proxy": "http://127.0.0.1:3129"},
+    )
+    monkeypatch.setattr(service.yt_dlp, "YoutubeDL", FakeYoutubeDL)
+    monkeypatch.setattr(
+        service,
+        "_convert_to_mp4",
+        lambda source, output: output.write_bytes(b"fake mp4"),
+    )
+    monkeypatch.setattr(
+        service,
+        "_convert_to_mp3",
+        lambda source, output: output.write_bytes(b"fake mp3"),
+    )
+
+    service._download_media(
+        "https://www.tiktok.com/@user/video/123456",
+        "best",
+        tmp_path,
+    )
+    mp4_opts = FakeYoutubeDL.instances[-1].options
+    assert mp4_opts["proxy"] == "http://127.0.0.1:3129"
+    assert mp4_opts["buffersize"] == 65536
+    assert mp4_opts["concurrent_fragment_downloads"] == 4
+    assert mp4_opts["socket_timeout"] == 15
+    assert mp4_opts["merge_output_format"] == "mp4"
+
+    service._download_media(
+        "https://www.tiktok.com/@user/video/123456",
+        "audio_mp3",
+        tmp_path,
+    )
+    mp3_opts = FakeYoutubeDL.instances[-1].options
+    assert mp3_opts["buffersize"] == 65536
+    assert mp3_opts["concurrent_fragment_downloads"] == 4
+    assert "merge_output_format" not in mp3_opts
+
+
+@pytest.mark.parametrize("format_id,expected_name", [
+    ("best", "clipfetch_media.mp4"),
+    ("audio_mp3", "clipfetch_audio.mp3"),
+])
+def test_download_reports_real_time_progress_for_mp4_and_mp3(
+    monkeypatch, tmp_path, format_id, expected_name
+):
+    class ProgressYoutubeDL(FakeYoutubeDL):
+        def process_ie_result(self, info, download=True):
+            assert download is True
+            for hook in self.options["progress_hooks"]:
+                hook({"status": "downloading", "downloaded_bytes": 250, "total_bytes": 1000})
+                hook({"status": "downloading", "downloaded_bytes": 500, "total_bytes": 1000})
+                hook({"status": "downloading", "downloaded_bytes": 1000, "total_bytes": 1000})
+                hook({"status": "finished", "downloaded_bytes": 1000, "total_bytes": 1000})
+            self._write_source_file()
+
+    monkeypatch.setattr(service, "get_egress_proxy_options", lambda: {})
+    monkeypatch.setattr(service, "validate_public_host", lambda url: None)
+    monkeypatch.setattr(service.yt_dlp, "YoutubeDL", ProgressYoutubeDL)
+    monkeypatch.setattr(
+        service,
+        "_convert_to_mp4",
+        lambda source, output: output.write_bytes(b"fake mp4"),
+    )
+    monkeypatch.setattr(
+        service,
+        "_convert_to_mp3",
+        lambda source, output: output.write_bytes(b"fake mp3"),
+    )
+
+    events = []
+    result = service._download_media(
+        "https://www.tiktok.com/@user/video/123456",
+        format_id,
+        tmp_path,
+        progress_callback=events.append,
+    )
+
+    assert result.name == expected_name
+    assert events[0] == {"status": "started"}
+    downloading = [ev for ev in events if ev["status"] == "downloading"]
+    percentages = [ev["percent"] for ev in downloading]
+    assert percentages == sorted(percentages)
+    assert percentages[-1] == 95
+    assert all(ev["indeterminate"] is False for ev in downloading)
+    assert events[-1]["status"] == "converting"
+
+
+def test_progress_tracker_handles_unknown_content_length_without_fake_percent():
+    events = []
+    tracker = service._DownloadProgressTracker(events.append)
+
+    tracker.handle_hook({"status": "downloading", "downloaded_bytes": 1024, "total_bytes": None})
+    tracker.handle_hook({"status": "downloading", "downloaded_bytes": 4096, "total_bytes": 0})
+    tracker.emit_converting()
+
+    assert events[0] == {"status": "started"}
+    downloading = [ev for ev in events if ev["status"] == "downloading"]
+    assert downloading
+    assert all(ev["indeterminate"] is True and ev["percent"] is None for ev in downloading)
+    assert events[-1] == {"status": "converting", "percent": None, "indeterminate": True}
+
+
+def test_progress_tracker_handles_multistream_formats_monotonically():
+    events = []
+    tracker = service._DownloadProgressTracker(events.append)
+    requested = [
+        {"format_id": "v1", "filesize": 800},
+        {"format_id": "a1", "filesize": 200},
+    ]
+
+    tracker.handle_hook({
+        "status": "downloading",
+        "downloaded_bytes": 400,
+        "total_bytes": 800,
+        "filename": "video.f1.mp4",
+        "info_dict": {"format_id": "v1", "requested_formats": requested},
+    })
+    tracker.handle_hook({
+        "status": "finished",
+        "downloaded_bytes": 800,
+        "total_bytes": 800,
+        "filename": "video.f1.mp4",
+        "info_dict": {"format_id": "v1", "requested_formats": requested},
+    })
+    tracker.handle_hook({
+        "status": "downloading",
+        "downloaded_bytes": 100,
+        "total_bytes": 200,
+        "filename": "audio.f2.m4a",
+        "info_dict": {"format_id": "a1", "requested_formats": requested},
+    })
+
+    percentages = [ev["percent"] for ev in events if ev["status"] == "downloading"]
+    assert percentages == [38, 85]
+
+
+def test_download_failure_before_first_byte_never_emits_started(monkeypatch, tmp_path):
+    class FailingBeforeTransferYoutubeDL(FakeYoutubeDL):
+        def process_ie_result(self, info, download=True):
+            raise RuntimeError("Upstream CDN rejected transfer")
+
+    monkeypatch.setattr(service, "get_egress_proxy_options", lambda: {})
+    monkeypatch.setattr(service, "validate_public_host", lambda url: None)
+    monkeypatch.setattr(service.yt_dlp, "YoutubeDL", FailingBeforeTransferYoutubeDL)
+
+    events = []
+    with pytest.raises(service.DownloadServiceError, match="Download failed"):
+        service._download_media(
+            "https://www.tiktok.com/@user/video/123456",
+            "best",
+            tmp_path,
+            progress_callback=events.append,
+        )
+
+    assert events == []

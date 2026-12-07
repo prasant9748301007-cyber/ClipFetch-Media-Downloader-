@@ -1,12 +1,17 @@
 import asyncio
+from collections.abc import AsyncIterator, Callable
+from dataclasses import dataclass, field
 import logging
 import os
 import re
+import secrets
 import shutil
 import subprocess
 import tempfile
+import threading
 import time
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from urllib.parse import urlsplit
 
 import yt_dlp
@@ -461,23 +466,166 @@ def _check_download_size(progress, output_dir: Path) -> None:
         raise DownloadServiceError(
             "The combined download size exceeds the 100 MB limit."
         )
+
+
+class _DownloadProgressTracker:
+    """Thread-safe tracker converting yt-dlp progress hooks into normalized events."""
+
+    def __init__(
+        self,
+        callback: Callable[[dict], None] | None = None,
+    ) -> None:
+        self._callback = callback
+        self._lock = threading.Lock()
+        self.started_emitted = False
+        self.last_percent: int | None = None
+        self.last_indeterminate: bool | None = None
+        self.last_emit_time = 0.0
+        self.completed_bytes = 0
+        self.seen_finished_keys: set[str] = set()
+
+    def _emit(self, payload: dict) -> None:
+        if self._callback is not None:
+            self._callback(payload)
+
+    def handle_hook(self, progress: dict) -> None:
+        status = progress.get("status")
+        if status not in {"downloading", "finished"}:
+            return
+
+        info_dict = progress.get("info_dict") or {}
+        stream_key = (
+            progress.get("filename")
+            or progress.get("tmpfilename")
+            or str(info_dict.get("format_id") or "default")
+        )
+
+        with self._lock:
+            if status == "finished":
+                if stream_key not in self.seen_finished_keys:
+                    self.seen_finished_keys.add(stream_key)
+                    stream_bytes = (
+                        progress.get("total_bytes")
+                        or progress.get("downloaded_bytes")
+                        or 0
+                    )
+                    if stream_bytes > 0:
+                        self.completed_bytes += int(stream_bytes)
+                return
+
+            if not self.started_emitted:
+                self.started_emitted = True
+                self._emit({"status": "started"})
+
+            downloaded = max(0, int(progress.get("downloaded_bytes") or 0))
+            requested_formats = info_dict.get("requested_formats")
+            percent: int | None = None
+
+            if isinstance(requested_formats, list) and len(requested_formats) > 1:
+                fmt_sizes = [
+                    fmt.get("filesize") or fmt.get("filesize_approx")
+                    for fmt in requested_formats
+                ]
+                if all(
+                    isinstance(size, (int, float)) and size > 0
+                    for size in fmt_sizes
+                ):
+                    combined_total = sum(int(size) for size in fmt_sizes)
+                    total_downloaded = self.completed_bytes + downloaded
+                    percent = min(
+                        95,
+                        max(0, int((total_downloaded * 95) / combined_total)),
+                    )
+                else:
+                    total = (
+                        progress.get("total_bytes")
+                        or progress.get("total_bytes_estimate")
+                    )
+                    if isinstance(total, (int, float)) and total > 0:
+                        stream_count = len(requested_formats)
+                        stream_index = min(
+                            len(self.seen_finished_keys),
+                            stream_count - 1,
+                        )
+                        stream_fraction = min(1.0, downloaded / float(total))
+                        overall = (stream_index + stream_fraction) / stream_count
+                        percent = min(95, max(0, int(overall * 95)))
+            else:
+                total = (
+                    progress.get("total_bytes")
+                    or progress.get("total_bytes_estimate")
+                )
+                if isinstance(total, (int, float)) and total > 0:
+                    percent = min(95, max(0, int((downloaded * 95) / float(total))))
+
+            indeterminate = percent is None
+            if not indeterminate:
+                if self.last_percent is not None:
+                    percent = max(self.last_percent, percent)
+            else:
+                percent = None
+
+            now = time.monotonic()
+            should_emit = (
+                self.last_indeterminate is None
+                or indeterminate != self.last_indeterminate
+                or (not indeterminate and percent != self.last_percent)
+                or (indeterminate and (now - self.last_emit_time) >= 0.5)
+            )
+            if not should_emit:
+                return
+
+            self.last_percent = percent
+            self.last_indeterminate = indeterminate
+            self.last_emit_time = now
+            self._emit({
+                "status": "downloading",
+                "percent": percent,
+                "indeterminate": indeterminate,
+            })
+
+    def emit_converting(self) -> None:
+        with self._lock:
+            if not self.started_emitted:
+                self.started_emitted = True
+                self._emit({"status": "started"})
+            indeterminate = (
+                True
+                if self.last_indeterminate is None
+                else self.last_indeterminate
+            )
+            self._emit({
+                "status": "converting",
+                "percent": None if indeterminate else self.last_percent,
+                "indeterminate": indeterminate,
+            })
+
+
 def _download_media(
     url: str,
     format_id: str,
     output_dir: Path,
+    progress_callback: Callable[[dict], None] | None = None,
 ) -> Path:
     """Download selected media and convert it to MP4 or MP3."""
 
     is_audio = format_id == "audio_mp3"
+    tracker = _DownloadProgressTracker(progress_callback)
+
+    def _on_yt_dlp_progress(progress: dict) -> None:
+        _check_download_size(progress, output_dir)
+        tracker.handle_hook(progress)
 
     options = {
         "format": "bestaudio/best" if is_audio else "best",
         "outtmpl": str(output_dir / "clipfetch_source.%(ext)s"),
         "noplaylist": True,
         "hls_prefer_native": True,
+        "concurrent_fragment_downloads": 4,
+        "buffersize": 65536,
         "quiet": True,
         "no_warnings": True,
-        "socket_timeout": 10,
+        "socket_timeout": 15,
         **get_retry_policy(
             retries=2,
             fragment_retries=1,
@@ -485,11 +633,11 @@ def _download_media(
             file_access_retries=1,
         ),
         "max_filesize": MAX_FILE_SIZE,
-        "progress_hooks": [
-            lambda progress: _check_download_size(progress, output_dir)
-        ],
+        "progress_hooks": [_on_yt_dlp_progress],
         "overwrites": True,
     }
+    if not is_audio:
+        options["merge_output_format"] = "mp4"
 
     if detect_platform(url).get("platform") == "TikTok":
         options["impersonate"] = ImpersonateTarget.from_str(
@@ -588,6 +736,7 @@ def _download_media(
             )
 
         conversion_started = time.perf_counter()
+        tracker.emit_converting()
 
         if is_audio:
             final_path = output_dir / "clipfetch_audio.mp3"
@@ -655,36 +804,49 @@ def _download_media(
             "Download failed. The media may be unavailable, "
             "unsupported, or restricted."
         ) from exc
-def _create_download_worker(url, format_id, output_dir):
+def _create_download_worker(
+    url,
+    format_id,
+    output_dir,
+    progress_callback: Callable[[dict], None] | None = None,
+):
     """Create the background download worker safely."""
 
-    worker_coroutine = asyncio.to_thread(
-        _download_media,
-        url,
-        format_id,
-        output_dir,
-    )
+    if progress_callback is None:
+        worker_coroutine = asyncio.to_thread(
+            _download_media,
+            url,
+            format_id,
+            output_dir,
+        )
+    else:
+        worker_coroutine = asyncio.to_thread(
+            _download_media,
+            url,
+            format_id,
+            output_dir,
+            progress_callback,
+        )
 
     try:
         return asyncio.create_task(worker_coroutine)
     except BaseException:
         worker_coroutine.close()
         raise
+
+
 def _create_temporary_directory():
     """Create an isolated temporary directory for a download."""
-
-    from tempfile import TemporaryDirectory
 
     DOWNLOAD_DIR.mkdir(mode=0o700, parents=True, exist_ok=True)
     return TemporaryDirectory(
         prefix="clipfetch_",
         dir=DOWNLOAD_DIR,
     )
-async def download_authorized_media(
-    url: str,
-    format_id: str,
-):
-    """Validate and download authorized media with resource limits."""
+
+
+def _validate_download_request(url: str, format_id: str) -> str:
+    """Validate and normalize URL and format selection for a download."""
 
     if isinstance(url, str):
         url = url.strip()
@@ -696,6 +858,17 @@ async def download_authorized_media(
         or not re.fullmatch(r"[A-Za-z0-9_.-]{1,40}", format_id)
     ):
         raise DownloadServiceError("Invalid format selection.")
+
+    return url
+
+
+async def download_authorized_media(
+    url: str,
+    format_id: str,
+):
+    """Validate and download authorized media with resource limits."""
+
+    url = _validate_download_request(url, format_id)
 
     try:
         await asyncio.wait_for(
@@ -771,3 +944,326 @@ async def download_authorized_media(
             _DOWNLOAD_SEMAPHORE.release()
 
         raise
+
+
+JOB_FILE_TTL_SECONDS = 120.0
+JOB_ERROR_TTL_SECONDS = 30.0
+MAX_TRACKED_JOBS = 20
+_JOB_ID_PATTERN = re.compile(r"^[A-Za-z0-9_-]{16,64}$")
+
+
+@dataclass
+class DownloadJob:
+    """Track a background media download and its progress stream."""
+
+    download_id: str
+    is_audio: bool
+    loop: asyncio.AbstractEventLoop
+    temporary_directory: TemporaryDirectory
+    notify_event: asyncio.Event = field(default_factory=asyncio.Event)
+    events: list[dict] = field(default_factory=list)
+    file_path: Path | None = None
+    terminal: bool = False
+    claimed: bool = False
+    created_at: float = field(default_factory=time.monotonic)
+    expires_at: float | None = None
+    expiry_task: asyncio.Task | None = None
+
+
+_DOWNLOAD_JOBS: dict[str, DownloadJob] = {}
+
+
+def _push_job_event(job: DownloadJob, event: dict) -> None:
+    """Append an event on the event loop thread and wake progress listeners."""
+
+    if job.terminal:
+        return
+    job.events.append(event)
+    if event.get("status") in {"ready", "error"}:
+        job.terminal = True
+    current_waiter = job.notify_event
+    job.notify_event = asyncio.Event()
+    current_waiter.set()
+
+
+def _remove_job(download_id: str, *, cleanup_dir: bool) -> None:
+    job = _DOWNLOAD_JOBS.pop(download_id, None)
+    if job is None:
+        return
+    if job.expiry_task is not None and not job.expiry_task.done():
+        try:
+            current = asyncio.current_task()
+        except RuntimeError:
+            current = None
+        if job.expiry_task is not current:
+            job.expiry_task.cancel()
+    if cleanup_dir and not job.claimed:
+        try:
+            job.temporary_directory.cleanup()
+        except OSError:
+            logger.warning("Failed to clean up expired download directory.")
+
+
+def _schedule_job_expiry(
+    job: DownloadJob,
+    *,
+    delay: float,
+    cleanup_dir: bool,
+) -> None:
+    job.expires_at = time.monotonic() + delay
+
+    async def _expire() -> None:
+        try:
+            await asyncio.sleep(delay)
+            _remove_job(job.download_id, cleanup_dir=cleanup_dir)
+        except asyncio.CancelledError:
+            pass
+
+    job.expiry_task = asyncio.create_task(_expire())
+
+
+def _prune_expired_jobs() -> None:
+    now = time.monotonic()
+    expired_ids = [
+        job_id
+        for job_id, job in _DOWNLOAD_JOBS.items()
+        if job.expires_at is not None and now >= job.expires_at
+    ]
+    for job_id in expired_ids:
+        _remove_job(job_id, cleanup_dir=True)
+
+
+def get_download_job(download_id: str) -> DownloadJob | None:
+    """Return an active or recently finished download job if valid."""
+
+    _prune_expired_jobs()
+    if not isinstance(download_id, str) or not _JOB_ID_PATTERN.fullmatch(download_id):
+        return None
+    return _DOWNLOAD_JOBS.get(download_id)
+
+
+async def _monitor_download_job(job: DownloadJob, worker: asyncio.Task) -> None:
+    """Wait for a job worker, release concurrency slot, and publish terminal state."""
+
+    def cleanup_after_late_worker(finished_task: asyncio.Task) -> None:
+        try:
+            finished_task.result()
+        except BaseException:
+            pass
+        finally:
+            try:
+                job.temporary_directory.cleanup()
+            finally:
+                _DOWNLOAD_SEMAPHORE.release()
+
+    try:
+        file_path = await asyncio.wait_for(
+            asyncio.shield(worker),
+            timeout=DOWNLOAD_TIMEOUT,
+        )
+    except asyncio.TimeoutError:
+        worker.add_done_callback(cleanup_after_late_worker)
+        _push_job_event(
+            job,
+            {
+                "status": "error",
+                "detail": "Download timed out. Please try again later.",
+            },
+        )
+        _schedule_job_expiry(job, delay=JOB_ERROR_TTL_SECONDS, cleanup_dir=False)
+        return
+    except asyncio.CancelledError:
+        worker.add_done_callback(cleanup_after_late_worker)
+        _push_job_event(
+            job,
+            {
+                "status": "error",
+                "detail": "Download was cancelled.",
+            },
+        )
+        _schedule_job_expiry(job, delay=5.0, cleanup_dir=False)
+        raise
+    except DownloadServiceError as exc:
+        _DOWNLOAD_SEMAPHORE.release()
+        job.temporary_directory.cleanup()
+        _push_job_event(
+            job,
+            {
+                "status": "error",
+                "detail": str(exc),
+            },
+        )
+        _schedule_job_expiry(job, delay=JOB_ERROR_TTL_SECONDS, cleanup_dir=False)
+        return
+    except Exception:
+        _DOWNLOAD_SEMAPHORE.release()
+        job.temporary_directory.cleanup()
+        _push_job_event(
+            job,
+            {
+                "status": "error",
+                "detail": (
+                    "Download failed. The media may be unavailable, "
+                    "unsupported, or restricted."
+                ),
+            },
+        )
+        _schedule_job_expiry(job, delay=JOB_ERROR_TTL_SECONDS, cleanup_dir=False)
+        return
+
+    _DOWNLOAD_SEMAPHORE.release()
+    job.file_path = file_path
+
+    last_percent = next(
+        (
+            ev.get("percent")
+            for ev in reversed(job.events)
+            if ev.get("status") in {"downloading", "converting"}
+        ),
+        None,
+    )
+    last_indeterminate = next(
+        (
+            ev.get("indeterminate")
+            for ev in reversed(job.events)
+            if ev.get("status") in {"downloading", "converting"}
+        ),
+        False,
+    )
+    if not any(ev.get("status") == "started" for ev in job.events):
+        _push_job_event(job, {"status": "started"})
+    ready_percent = None if last_indeterminate else max(last_percent or 0, 96)
+    file_size = file_path.stat().st_size if file_path.is_file() else 0
+
+    expected_filename = (
+        "clipfetch_audio.mp3" if job.is_audio else "clipfetch_media.mp4"
+    )
+    _push_job_event(
+        job,
+        {
+            "status": "ready",
+            "percent": ready_percent,
+            "indeterminate": bool(last_indeterminate),
+            "file_size": file_size,
+            "filename": expected_filename,
+        },
+    )
+    _schedule_job_expiry(job, delay=JOB_FILE_TTL_SECONDS, cleanup_dir=True)
+
+
+async def start_download_job(url: str, format_id: str) -> str:
+    """Validate request, acquire concurrency slot, and start tracked download job."""
+
+    url = _validate_download_request(url, format_id)
+    _prune_expired_jobs()
+
+    if len(_DOWNLOAD_JOBS) >= MAX_TRACKED_JOBS:
+        raise DownloadServiceError(
+            "The server is busy. Please try again in a moment."
+        )
+
+    try:
+        await asyncio.wait_for(
+            _DOWNLOAD_SEMAPHORE.acquire(),
+            timeout=DOWNLOAD_QUEUE_TIMEOUT,
+        )
+    except asyncio.TimeoutError as exc:
+        raise DownloadServiceError(
+            "The server is busy. Please try again in a moment."
+        ) from exc
+
+    temporary_directory = None
+    download_id = secrets.token_urlsafe(18)
+
+    try:
+        temporary_directory = _create_temporary_directory()
+        output_dir = Path(temporary_directory.name)
+        loop = asyncio.get_running_loop()
+        job = DownloadJob(
+            download_id=download_id,
+            is_audio=(format_id == "audio_mp3"),
+            loop=loop,
+            temporary_directory=temporary_directory,
+        )
+        _DOWNLOAD_JOBS[download_id] = job
+
+        def on_progress(event: dict) -> None:
+            try:
+                loop.call_soon_threadsafe(_push_job_event, job, event)
+            except RuntimeError:
+                pass
+
+        worker = _create_download_worker(
+            url,
+            format_id,
+            output_dir,
+            on_progress,
+        )
+        asyncio.create_task(_monitor_download_job(job, worker))
+        return download_id
+    except BaseException:
+        _DOWNLOAD_JOBS.pop(download_id, None)
+        try:
+            if temporary_directory is not None:
+                temporary_directory.cleanup()
+        finally:
+            _DOWNLOAD_SEMAPHORE.release()
+        raise
+
+
+async def iter_download_progress(
+    download_id: str,
+    heartbeat_interval: float = 15.0,
+) -> AsyncIterator[dict | None]:
+    """Yield progress events for a download job until a terminal event occurs."""
+
+    job = get_download_job(download_id)
+    if job is None:
+        raise DownloadServiceError("Download session not found or expired.")
+
+    index = 0
+    while True:
+        while index < len(job.events):
+            event = job.events[index]
+            index += 1
+            yield event
+            if event.get("status") in {"ready", "error"}:
+                return
+
+        if job.terminal:
+            return
+
+        waiter = job.notify_event
+        try:
+            await asyncio.wait_for(waiter.wait(), timeout=heartbeat_interval)
+        except asyncio.TimeoutError:
+            yield None
+
+
+def claim_download_file(
+    download_id: str,
+) -> tuple[Path, TemporaryDirectory, bool]:
+    """Claim the finished file and temporary directory for streaming once."""
+
+    job = get_download_job(download_id)
+    if (
+        job is None
+        or job.claimed
+        or job.file_path is None
+        or not job.file_path.is_file()
+    ):
+        raise DownloadServiceError(
+            "Download file is not available, has expired, or has already been used."
+        )
+
+    temp_dir_name = getattr(job.temporary_directory, "name", None)
+    if temp_dir_name is not None:
+        temp_root = Path(temp_dir_name).resolve()
+        if not job.file_path.resolve().is_relative_to(temp_root):
+            raise DownloadServiceError(
+                "Download file is not available, has expired, or has already been used."
+            )
+
+    job.claimed = True
+    _remove_job(download_id, cleanup_dir=False)
+    return job.file_path, job.temporary_directory, job.is_audio

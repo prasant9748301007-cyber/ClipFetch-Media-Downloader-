@@ -1,3 +1,3 @@
 window.CLIPFETCH_CONFIG = {
-    API_BASE_URL: "https://clipfetch-media-downloader.onrender.com"
+    API_BASE_URL: "http://127.0.0.1:8001"
 };

@@ -26,10 +26,16 @@ const mediaFormat = document.getElementById("mediaFormat");
 
 const formatOptions = document.getElementById("formatOptions");
 const downloadButton = document.getElementById("downloadBtn");
+const downloadProgressFill = document.getElementById("downloadProgressFill");
+const downloadBtnIcon = document.getElementById("downloadBtnIcon");
+const downloadBtnLabel = document.getElementById("downloadBtnLabel");
 
 // Current media information
 let currentMediaURL = "";
 let currentMedia = null;
+let isDownloadActive = false;
+let activeDownloadController = null;
+let downloadResetTimer = null;
 
 
 // ========================================
@@ -82,12 +88,112 @@ function setFetching(isLoading) {
         : "⌕ Fetch Media";
 }
 
-function setDownloading(isLoading) {
-    downloadButton.disabled = isLoading;
+function updateDownloadButtonState({
+    mode = "idle",
+    percent = null,
+    indeterminate = false,
+} = {}) {
+    if (downloadResetTimer !== null) {
+        window.clearTimeout(downloadResetTimer);
+        downloadResetTimer = null;
+    }
 
-    downloadButton.textContent = isLoading
-        ? "Downloading..."
-        : "⇩ Download Media";
+    downloadButton.classList.remove(
+        "is-starting",
+        "is-downloading",
+        "is-indeterminate",
+        "is-complete"
+    );
+
+    if (mode === "starting") {
+        downloadButton.disabled = true;
+        downloadButton.setAttribute("aria-busy", "true");
+        downloadButton.classList.add("is-starting");
+        if (downloadProgressFill) {
+            downloadProgressFill.style.width = "0%";
+        }
+        if (downloadBtnIcon) {
+            downloadBtnIcon.hidden = true;
+        }
+        if (downloadBtnLabel) {
+            downloadBtnLabel.textContent = "Starting...";
+        } else {
+            downloadButton.textContent = "Starting...";
+        }
+        return;
+    }
+
+    if (mode === "downloading") {
+        downloadButton.disabled = true;
+        downloadButton.setAttribute("aria-busy", "true");
+        downloadButton.classList.add("is-downloading");
+
+        const hasPercent =
+            !indeterminate &&
+            typeof percent === "number" &&
+            Number.isFinite(percent);
+
+        if (downloadBtnIcon) {
+            downloadBtnIcon.hidden = true;
+        }
+
+        if (hasPercent) {
+            const clamped = Math.max(0, Math.min(100, Math.round(percent)));
+            if (downloadProgressFill) {
+                downloadProgressFill.style.width = `${clamped}%`;
+            }
+            if (downloadBtnLabel) {
+                downloadBtnLabel.textContent = `Downloading... ${clamped}%`;
+            } else {
+                downloadButton.textContent = `Downloading... ${clamped}%`;
+            }
+        } else {
+            downloadButton.classList.add("is-indeterminate");
+            if (downloadProgressFill) {
+                downloadProgressFill.style.width = "";
+            }
+            if (downloadBtnLabel) {
+                downloadBtnLabel.textContent = "Downloading...";
+            } else {
+                downloadButton.textContent = "Downloading...";
+            }
+        }
+        return;
+    }
+
+    if (mode === "complete") {
+        downloadButton.disabled = false;
+        downloadButton.removeAttribute("aria-busy");
+        downloadButton.classList.add("is-complete");
+        if (downloadProgressFill) {
+            downloadProgressFill.style.width = "100%";
+        }
+        if (downloadBtnIcon) {
+            downloadBtnIcon.textContent = "✓";
+            downloadBtnIcon.hidden = false;
+        }
+        if (downloadBtnLabel) {
+            downloadBtnLabel.textContent = "Downloaded";
+        } else {
+            downloadButton.textContent = "Downloaded";
+        }
+        return;
+    }
+
+    downloadButton.disabled = !currentMedia;
+    downloadButton.removeAttribute("aria-busy");
+    if (downloadProgressFill) {
+        downloadProgressFill.style.width = "0%";
+    }
+    if (downloadBtnIcon) {
+        downloadBtnIcon.textContent = "⇩";
+        downloadBtnIcon.hidden = false;
+    }
+    if (downloadBtnLabel) {
+        downloadBtnLabel.textContent = "Download";
+    } else {
+        downloadButton.textContent = "⇩ Download";
+    }
 }
 
 
@@ -96,6 +202,12 @@ function setDownloading(isLoading) {
 // ========================================
 
 function clearMediaResult() {
+    if (activeDownloadController) {
+        activeDownloadController.abort();
+        activeDownloadController = null;
+    }
+    isDownloadActive = false;
+
     currentMediaURL = "";
     currentMedia = null;
 
@@ -113,7 +225,7 @@ function clearMediaResult() {
 
     formatOptions.replaceChildren();
 
-    downloadButton.disabled = true;
+    updateDownloadButtonState({ mode: "idle" });
 
     hideDownloadStatus();
 }
@@ -361,7 +473,7 @@ function displayMetadata(media) {
     // Display available download formats
     createFormatOptions(formats);
 
-    downloadButton.disabled = false;
+    updateDownloadButtonState({ mode: "idle" });
 
     resultCard.scrollIntoView({
         behavior: "smooth",
@@ -437,10 +549,19 @@ form.addEventListener("submit", async (event) => {
         }
 
         if (!response.ok) {
-            const message =
-                typeof data?.detail === "string"
-                    ? data.detail
+            let message =
+                response.status >= 500
+                    ? "The server encountered an error while retrieving media information."
                     : "Unable to retrieve media information.";
+
+            if (typeof data?.detail === "string" && data.detail.trim()) {
+                message = data.detail;
+            } else if (
+                Array.isArray(data?.detail) &&
+                typeof data.detail[0]?.msg === "string"
+            ) {
+                message = data.detail[0].msg;
+            }
 
             throw new Error(message);
         }
@@ -458,10 +579,12 @@ form.addEventListener("submit", async (event) => {
     } catch (error) {
         console.error("ClipFetch metadata error:", error);
 
-        showStatus(
-            error.message || "Unable to retrieve media metadata.",
-            "error"
-        );
+        const message =
+            error instanceof TypeError
+                ? "Unable to reach the ClipFetch API server. Please check that the backend is running."
+                : (error.message || "Unable to retrieve media metadata.");
+
+        showStatus(message, "error");
 
     } finally {
         setFetching(false);
@@ -473,7 +596,151 @@ form.addEventListener("submit", async (event) => {
 // DOWNLOAD MEDIA
 // ========================================
 
+function getDownloadFilename(readyEvent, isAudio) {
+    const defaultName = isAudio
+        ? "clipfetch_audio.mp3"
+        : "clipfetch_media.mp4";
+    const rawName = typeof readyEvent?.filename === "string"
+        ? readyEvent.filename.trim()
+        : "";
+
+    let filename = rawName && !/[\\/]/.test(rawName)
+        ? rawName
+        : defaultName;
+
+    const expectedExt = isAudio ? ".mp3" : ".mp4";
+    if (!filename.toLowerCase().endsWith(expectedExt)) {
+        filename = filename.replace(/\.[a-z0-9]{1,8}$/i, "") + expectedExt;
+    }
+
+    return filename;
+}
+
+function triggerNativeDownload(fileUrl, filename) {
+    const link = document.createElement("a");
+    link.href = fileUrl;
+    link.download = filename;
+    link.rel = "noopener";
+    link.style.display = "none";
+
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+}
+
+async function readJsonErrorMessage(response, fallback) {
+    let message = fallback;
+    try {
+        const data = await response.json();
+        if (typeof data?.detail === "string" && data.detail.trim()) {
+            message = data.detail;
+        }
+    } catch {
+        // Keep fallback error message.
+    }
+    return message;
+}
+
+async function consumeDownloadProgress(downloadId, signal, onEvent) {
+    const progressResponse = await fetch(
+        `${API_BASE_URL}/api/download/${encodeURIComponent(downloadId)}/progress`,
+        {
+            method: "GET",
+            signal,
+        }
+    );
+
+    if (!progressResponse.ok) {
+        const message = await readJsonErrorMessage(
+            progressResponse,
+            "Unable to track download progress."
+        );
+        throw new Error(message);
+    }
+
+    if (!progressResponse.body || typeof progressResponse.body.getReader !== "function") {
+        throw new Error("Streaming progress is not supported by this browser.");
+    }
+
+    const reader = progressResponse.body.getReader();
+    const decoder = new TextDecoder("utf-8");
+    let buffer = "";
+    let readyEvent = null;
+
+    const processBlock = (block) => {
+        const lines = block.split(/\r?\n/);
+        for (const line of lines) {
+            if (!line.startsWith("data:")) {
+                continue;
+            }
+            const rawJson = line.slice(5).trim();
+            if (!rawJson) {
+                continue;
+            }
+            const event = JSON.parse(rawJson);
+            onEvent(event);
+            if (event.status === "error") {
+                throw new Error(
+                    event.detail || "Download failed. Please try again."
+                );
+            }
+            if (event.status === "ready") {
+                readyEvent = event;
+            }
+        }
+    };
+
+    try {
+        while (true) {
+            const { value, done } = await reader.read();
+            if (done) {
+                break;
+            }
+            buffer += decoder.decode(value, { stream: true });
+
+            let separatorMatch;
+            while ((separatorMatch = /\r?\n\r?\n/.exec(buffer)) !== null) {
+                const block = buffer.slice(0, separatorMatch.index);
+                buffer = buffer.slice(
+                    separatorMatch.index + separatorMatch[0].length
+                );
+                processBlock(block);
+                if (readyEvent) {
+                    return readyEvent;
+                }
+            }
+        }
+
+        buffer += decoder.decode();
+        if (buffer.trim()) {
+            processBlock(buffer);
+        }
+    } finally {
+        try {
+            await reader.cancel();
+        } catch {
+            // Ignore stream cancellation errors on teardown.
+        }
+    }
+
+    if (!readyEvent) {
+        throw new Error("Download ended before the file was ready.");
+    }
+
+    return readyEvent;
+}
+
+formatOptions.addEventListener("change", () => {
+    if (!isDownloadActive && currentMedia) {
+        updateDownloadButtonState({ mode: "idle" });
+    }
+});
+
 downloadButton.addEventListener("click", async () => {
+    if (isDownloadActive) {
+        return;
+    }
+
     const url = currentMediaURL;
 
     const selectedFormat = document.querySelector(
@@ -490,49 +757,21 @@ downloadButton.addEventListener("click", async () => {
         return;
     }
 
-    setDownloading(true);
-    showDownloadStatus("Preparing your download. Please wait...");
-    let waitMessageTimer = null;
+    isDownloadActive = true;
+    updateDownloadButtonState({ mode: "starting" });
+    showDownloadStatus("Starting your download...");
+
+    let completed = false;
+    let hasStarted = false;
 
     try {
-        let saveFileHandle = null;
+        const isAudio = formatId === "audio_mp3";
 
-        // Choose the destination during the click gesture so capable browsers
-        // can stream large responses directly to disk instead of buffering a
-        // complete Blob in memory.
-        if (typeof window.showSaveFilePicker === "function") {
-            try {
-                const isAudio = formatId === "audio_mp3";
-                saveFileHandle = await window.showSaveFilePicker({
-                    suggestedName: isAudio
-                        ? "clipfetch_audio.mp3"
-                        : "clipfetch_media.mp4",
-                    types: [{
-                        description: isAudio ? "MP3 audio" : "MP4 video",
-                        accept: isAudio
-                            ? { "audio/mpeg": [".mp3"] }
-                            : { "video/mp4": [".mp4"] },
-                    }],
-                });
-            } catch (error) {
-                if (error?.name === "AbortError") {
-                    showDownloadStatus("Download cancelled.");
-                    return;
-                }
+        const controller = new AbortController();
+        activeDownloadController = controller;
 
-                // Fall back to standard Blob download if file picker fails.
-                saveFileHandle = null;
-            }
-        }
-
-        waitMessageTimer = window.setTimeout(() => {
-            showDownloadStatus(
-                "The server is still preparing the file. The browser download starts when preparation is complete."
-            );
-        }, 10000);
-
-        const response = await fetch(
-            `${API_BASE_URL}/api/download`,
+        const startResponse = await fetch(
+            `${API_BASE_URL}/api/download/start`,
             {
                 method: "POST",
                 headers: {
@@ -541,119 +780,99 @@ downloadButton.addEventListener("click", async () => {
                 body: JSON.stringify({
                     url: url,
                     format_id: formatId
-                })
+                }),
+                signal: controller.signal,
             }
         );
 
-        if (!response.ok) {
-            let message = "Download failed. Please try again.";
-
-            try {
-                const data = await response.json();
-
-                if (typeof data.detail === "string") {
-                    message = data.detail;
-                }
-            } catch {
-                // Keep default error message.
-            }
-
+        if (!startResponse.ok) {
+            const message = await readJsonErrorMessage(
+                startResponse,
+                "Download failed. Please try again."
+            );
             throw new Error(message);
         }
 
-        if (
-            saveFileHandle &&
-            response.body &&
-            typeof response.body.pipeTo === "function"
-        ) {
-            const writable = await saveFileHandle.createWritable();
+        const startData = await startResponse.json();
+        const downloadId = startData?.download_id;
+        if (!downloadId) {
+            throw new Error("The server did not start a download session.");
+        }
 
-            try {
-                await response.body.pipeTo(writable);
-            } catch (error) {
-                try {
-                    await writable.abort(error);
-                } catch {
-                    // Preserve the original stream error for the user.
-                }
-
-                throw error;
+        const markStarted = () => {
+            if (!hasStarted) {
+                hasStarted = true;
+                showDownloadStatus(
+                    "Your download has started successfully.",
+                    "success"
+                );
             }
+        };
 
-            showDownloadStatus(
-                "Your download has been saved successfully.",
-                "success"
-            );
+        const readyEvent = await consumeDownloadProgress(
+            downloadId,
+            controller.signal,
+            (event) => {
+                if (event.status === "started") {
+                    markStarted();
+                    updateDownloadButtonState({
+                        mode: "downloading",
+                        indeterminate: true,
+                    });
+                } else if (
+                    event.status === "downloading" ||
+                    event.status === "converting"
+                ) {
+                    markStarted();
+                    updateDownloadButtonState({
+                        mode: "downloading",
+                        percent: event.percent,
+                        indeterminate: Boolean(event.indeterminate),
+                    });
+                }
+            }
+        );
+
+        if (controller.signal.aborted) {
             return;
         }
 
-        const blob = await response.blob();
+        const fileUrl = `${API_BASE_URL}/api/download/${encodeURIComponent(downloadId)}/file`;
+        const filename = getDownloadFilename(readyEvent, isAudio);
+        triggerNativeDownload(fileUrl, filename);
 
-        if (blob.size === 0) {
-            throw new Error("The server returned an empty file.");
-        }
-
-        // Get filename from response headers
-        const disposition = response.headers.get("Content-Disposition");
-        const isAudio = formatId === "audio_mp3";
-
-        let filename = isAudio
-            ? "clipfetch_audio.mp3"
-            : "clipfetch_media.mp4";
-
-        if (disposition) {
-            const utf8Match = disposition.match(
-                /filename\*=UTF-8''([^;]+)/i
-            );
-
-            const normalMatch = disposition.match(
-                /filename="?([^";]+)"?/i
-            );
-
-            const rawFilename = utf8Match?.[1]
-                ? decodeURIComponent(utf8Match[1].trim())
-                : normalMatch?.[1]?.trim();
-
-            if (rawFilename) {
-                filename = rawFilename;
-            }
-        }
-
-        // Ensure the downloaded file has an appropriate extension
-        if (!/\.[a-z0-9]{2,5}$/i.test(filename)) {
-            filename += isAudio ? ".mp3" : ".mp4";
-        }
-        // Create downloadable file
-        const objectURL = URL.createObjectURL(blob);
-
-        const link = document.createElement("a");
-        link.href = objectURL;
-        link.download = filename;
-
-        document.body.appendChild(link);
-        link.click();
-        link.remove();
-
-        setTimeout(() => {
-            URL.revokeObjectURL(objectURL);
-        }, 10000);
-
+        completed = true;
+        isDownloadActive = false;
+        updateDownloadButtonState({ mode: "complete" });
         showDownloadStatus(
-            "Your download has started successfully.",
+            "Your browser download has started.",
             "success"
         );
+        downloadResetTimer = window.setTimeout(() => {
+            if (!isDownloadActive) {
+                updateDownloadButtonState({ mode: "idle" });
+            }
+        }, 2000);
 
     } catch (error) {
+        if (error?.name === "AbortError") {
+            return;
+        }
         console.error("ClipFetch download error:", error);
 
-        showDownloadStatus(
-            error.message || "Unable to download media.",
-            "error"
-        );
+        const message =
+            error instanceof TypeError
+                ? "Unable to reach the ClipFetch API server. Please check that the backend is running."
+                : (error.message || "Unable to download media.");
+
+        showDownloadStatus(message, "error");
 
     } finally {
-        window.clearTimeout(waitMessageTimer);
-        setDownloading(false);
+        activeDownloadController = null;
+        isDownloadActive = false;
+        if (!completed) {
+            updateDownloadButtonState({ mode: "idle" });
+        }
     }
 });
 

@@ -279,6 +279,12 @@ a {
     border-radius: 11px;
     background: white;
     min-width: 0;
+    transition: border-color 0.2s, box-shadow 0.2s;
+}
+
+.url-input-wrap:focus-within {
+    border-color: #93a8ff;
+    box-shadow: 0 0 0 3px rgba(81, 69, 255, 0.12);
 }
 
 .link-icon {
@@ -712,6 +718,8 @@ a {
 }
 
 .download-button {
+    position: relative;
+    overflow: hidden;
     width: 100%;
     min-height: 43px;
     margin-top: 13px;
@@ -724,11 +732,69 @@ a {
     cursor: pointer;
     box-shadow: 0 5px 12px rgba(68, 82, 235, 0.18);
     transition: 0.2s;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
 }
 
-.download-button span {
+.download-button.is-starting:disabled,
+.download-button.is-downloading:disabled,
+.download-button.is-complete:disabled {
+    opacity: 0.96;
+}
+
+.download-progress-fill {
+    position: absolute;
+    top: 0;
+    left: 0;
+    bottom: 0;
+    width: 0%;
+    background: linear-gradient(
+        90deg,
+        rgba(255, 255, 255, 0.22),
+        rgba(255, 255, 255, 0.38)
+    );
+    transition: width 0.18s ease;
+    pointer-events: none;
+    z-index: 0;
+}
+
+.download-button.is-indeterminate .download-progress-fill {
+    width: 42%;
+    transition: none;
+    animation: clipfetch-download-indeterminate 1.25s ease-in-out infinite;
+}
+
+.download-button.is-complete .download-progress-fill {
+    width: 100%;
+    background: linear-gradient(90deg, #16a34a, #22c55e);
+}
+
+@keyframes clipfetch-download-indeterminate {
+    0% {
+        transform: translateX(-115%);
+    }
+    100% {
+        transform: translateX(260%);
+    }
+}
+
+.download-button-content {
+    position: relative;
+    z-index: 1;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 7px;
+}
+
+.download-button-icon {
     font-size: 19px;
-    margin-right: 7px;
+    line-height: 1;
+}
+
+.download-button-icon[hidden] {
+    display: none;
 }
 
 .download-note {
@@ -1115,8 +1181,7 @@ body.dark-theme .hero p {
 body.dark-theme .platform-card,
 body.dark-theme .media-card,
 body.dark-theme .download-card,
-body.dark-theme .url-form,
-body.dark-theme .url-input-wrap {
+body.dark-theme .url-form {
     background: var(--surface);
     border-color: var(--border);
     color: var(--text);
@@ -1130,13 +1195,40 @@ body.dark-theme .platform-section {
 }
 
 /* URL input */
+body.dark-theme .url-input-wrap {
+    background: #17243a;
+    border-color: #465773;
+    color: #f1f5ff;
+}
+
+body.dark-theme .url-input-wrap:focus-within {
+    border-color: #8298ff;
+    box-shadow: 0 0 0 3px rgba(130, 152, 255, 0.18);
+}
+
 body.dark-theme input,
 body.dark-theme textarea,
-body.dark-theme select,
-body.dark-theme .url-input-wrap input {
+body.dark-theme select {
     background: #17243a;
     color: #f1f5ff;
     border-color: #465773;
+}
+
+body.dark-theme .url-input-wrap input,
+body.dark-theme .url-input-wrap input:focus {
+    background: transparent;
+    border: 0;
+    outline: none;
+    box-shadow: none;
+    color: #f1f5ff;
+}
+
+body.dark-theme .url-input-wrap input:-webkit-autofill,
+body.dark-theme .url-input-wrap input:-webkit-autofill:hover,
+body.dark-theme .url-input-wrap input:-webkit-autofill:focus {
+    -webkit-text-fill-color: #f1f5ff;
+    box-shadow: 0 0 0 1000px #17243a inset;
+    caret-color: #f1f5ff;
 }
 
 body.dark-theme input::placeholder,
@@ -1150,6 +1242,11 @@ body.dark-theme textarea:focus,
 body.dark-theme select:focus {
     border-color: #8298ff;
     outline-color: #8298ff;
+}
+
+body.dark-theme .url-input-wrap input:focus {
+    border: 0;
+    outline: none;
 }
 
 /* Format selection */

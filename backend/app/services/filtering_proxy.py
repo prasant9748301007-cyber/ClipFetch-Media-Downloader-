@@ -24,7 +24,7 @@ logger = logging.getLogger(__name__)
 
 CONNECT_TIMEOUT = 10
 HEADER_LIMIT = 16 * 1024
-RELAY_BUFFER = 64 * 1024
+RELAY_BUFFER = 256 * 1024
 MAX_PROXY_CONNECTIONS = 64
 
 
@@ -89,10 +89,17 @@ def resolve_public_destination(
 def _connect_validated(host: str, port: int) -> socket.socket:
     """Connect directly to a previously validated address, avoiding a second DNS lookup."""
     candidates = resolve_public_destination(host, port)
-    last_error = None
-    for family, address in candidates:
+    deadline = time.monotonic() + CONNECT_TIMEOUT
+    last_error: BaseException | None = None
+    total = len(candidates)
+    for index, (family, address) in enumerate(candidates):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            last_error = TimeoutError("Timed out connecting to validated destination.")
+            break
+        attempt_timeout = min(3.5, remaining) if index < total - 1 else remaining
         connection = socket.socket(family, socket.SOCK_STREAM)
-        connection.settimeout(CONNECT_TIMEOUT)
+        connection.settimeout(attempt_timeout)
         try:
             endpoint = (address, port, 0, 0) if family == socket.AF_INET6 else (address, port)
             connection.connect(endpoint)
@@ -142,6 +149,8 @@ class _ProxyHandler(socketserver.BaseRequestHandler):
     def handle(self) -> None:
         deadline = time.monotonic() + CONNECT_TIMEOUT
         self.request.settimeout(CONNECT_TIMEOUT)
+        host: str | None = None
+        port: int | None = None
         try:
             request = bytearray()
             while b"\r\n\r\n" not in request and len(request) <= HEADER_LIMIT:
@@ -154,6 +163,7 @@ class _ProxyHandler(socketserver.BaseRequestHandler):
                     return
                 request.extend(chunk)
             if len(request) > HEADER_LIMIT:
+                logger.warning("Proxy rejected oversized CONNECT header.")
                 self._respond(b"431 Request Header Fields Too Large\r\n\r\n")
                 return
             sep_idx = request.find(b"\r\n\r\n")
@@ -163,10 +173,24 @@ class _ProxyHandler(socketserver.BaseRequestHandler):
             extra_bytes = bytes(request[sep_idx + 4:])
             host, port = parse_connect_request(header_bytes)
             upstream = _connect_validated(host, port)
-        except (DestinationRejected, ValueError, UnicodeError):
+        except (DestinationRejected, ValueError, UnicodeError) as exc:
+            logger.warning(
+                "Proxy rejected CONNECT target %s:%s (%s: %s)",
+                host or "<unknown>",
+                port or "-",
+                type(exc).__name__,
+                exc,
+            )
             self._respond(b"403 Destination Rejected\r\n\r\n")
             return
-        except (OSError, TimeoutError):
+        except (OSError, TimeoutError) as exc:
+            logger.warning(
+                "Proxy upstream connect failed for %s:%s (%s: %s)",
+                host or "<unknown>",
+                port or "-",
+                type(exc).__name__,
+                exc,
+            )
             self._respond(b"502 Upstream Unavailable\r\n\r\n")
             return
 
@@ -174,6 +198,11 @@ class _ProxyHandler(socketserver.BaseRequestHandler):
             self.request.sendall(b"HTTP/1.1 200 Connection Established\r\n\r\n")
             self.request.settimeout(60)
             upstream.settimeout(60)
+            for sock in (self.request, upstream):
+                try:
+                    sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                except OSError:
+                    pass
             if extra_bytes:
                 upstream.sendall(extra_bytes)
             self._relay(self.request, upstream)

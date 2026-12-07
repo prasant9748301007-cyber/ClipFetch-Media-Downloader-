@@ -283,3 +283,71 @@ def test_filtering_proxy_process_shuts_down_gracefully_on_sigterm():
         if proc.poll() is None:
             proc.kill()
             proc.wait(timeout=5.0)
+
+
+def test_connect_validated_falls_back_within_connect_budget(monkeypatch):
+    attempts = []
+
+    monkeypatch.setattr(
+        filtering_proxy,
+        "resolve_public_destination",
+        lambda host, port: [
+            (socket.AF_INET, "8.8.8.8"),
+            (socket.AF_INET, "8.8.4.4"),
+        ],
+    )
+
+    class FallbackSocket:
+        def __init__(self, family, kind):
+            self.family = family
+            self.timeout = None
+
+        def settimeout(self, timeout):
+            self.timeout = timeout
+
+        def connect(self, address):
+            attempts.append((address, self.timeout))
+            if address[0] == "8.8.8.8":
+                raise OSError("first IP unreachable")
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(filtering_proxy.socket, "socket", FallbackSocket)
+    conn = filtering_proxy._connect_validated("cdn.example", 443)
+    assert conn is not None
+    assert [addr for addr, _ in attempts] == [("8.8.8.8", 443), ("8.8.4.4", 443)]
+    assert attempts[0][1] <= 3.5
+
+
+def test_proxy_relay_buffer_size_and_nodelay_over_tcp_loopback(monkeypatch):
+    assert filtering_proxy.RELAY_BUFFER == 256 * 1024
+
+    upstream_listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    upstream_listener.bind(("127.0.0.1", 0))
+    upstream_listener.listen(1)
+    upstream_port = upstream_listener.getsockname()[1]
+
+    def open_loopback_tcp_tunnel(host, port):
+        return socket.create_connection(("127.0.0.1", upstream_port), timeout=2.0)
+
+    monkeypatch.setattr(filtering_proxy, "_connect_validated", open_loopback_tcp_tunnel)
+    server = filtering_proxy._ThreadedProxy(
+        ("127.0.0.1", 0), filtering_proxy._ProxyHandler
+    )
+    server_thread = threading.Thread(target=server.serve_forever, daemon=True)
+    server_thread.start()
+    try:
+        with socket.create_connection(server.server_address, timeout=2.0) as client_sock:
+            client_sock.sendall(b"CONNECT cdn.example:443 HTTP/1.1\r\n\r\n")
+            assert client_sock.recv(256).startswith(b"HTTP/1.1 200")
+            upstream_peer, _ = upstream_listener.accept()
+            with upstream_peer:
+                client_sock.sendall(b"hello")
+                assert upstream_peer.recv(16) == b"hello"
+                upstream_peer.sendall(b"world")
+                assert client_sock.recv(16) == b"world"
+    finally:
+        server.shutdown()
+        server.server_close()
+        upstream_listener.close()

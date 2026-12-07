@@ -255,3 +255,67 @@ def test_download_worker_failure_cleans_directory_and_releases_slot(
         service._DOWNLOAD_SEMAPHORE.release()
 
     asyncio.run(run_test())
+
+
+def test_tracked_download_respects_concurrency_limit_and_releases_slot(monkeypatch):
+    monkeypatch.setattr(service, "_validate_url", lambda url: None)
+    monkeypatch.setattr(service, "DOWNLOAD_QUEUE_TIMEOUT", 0.1)
+    monkeypatch.setattr(
+        service,
+        "_DOWNLOAD_SEMAPHORE",
+        asyncio.Semaphore(2),
+    )
+    service._DOWNLOAD_JOBS.clear()
+
+    two_workers_started = threading.Event()
+    finish_workers = threading.Event()
+    lock = threading.Lock()
+    active = 0
+
+    def slow_worker(url, format_id, output_dir, progress_callback=None):
+        nonlocal active
+        with lock:
+            active += 1
+            if active == 2:
+                two_workers_started.set()
+        try:
+            finish_workers.wait(timeout=2)
+            out = output_dir / "clipfetch_media.mp4"
+            out.write_bytes(b"ok")
+            return out
+        finally:
+            with lock:
+                active -= 1
+
+    monkeypatch.setattr(service, "_download_media", slow_worker)
+
+    async def run_test():
+        id1 = await service.start_download_job(TEST_URL, "best")
+        id2 = await service.start_download_job(TEST_URL, "best")
+
+        await asyncio.wait_for(
+            asyncio.to_thread(two_workers_started.wait),
+            timeout=1,
+        )
+
+        with pytest.raises(service.DownloadServiceError, match="server is busy"):
+            await service.start_download_job(TEST_URL, "best")
+
+        finish_workers.set()
+
+        for job_id in (id1, id2):
+            terminal = None
+            async for ev in service.iter_download_progress(job_id):
+                if ev and ev.get("status") in {"ready", "error"}:
+                    terminal = ev
+            assert terminal and terminal["status"] == "ready"
+            _, tmp_dir, _ = service.claim_download_file(job_id)
+            tmp_dir.cleanup()
+
+        # Semaphore slots must be released even before/independently of claiming files.
+        await asyncio.wait_for(service._DOWNLOAD_SEMAPHORE.acquire(), timeout=0.2)
+        await asyncio.wait_for(service._DOWNLOAD_SEMAPHORE.acquire(), timeout=0.2)
+        service._DOWNLOAD_SEMAPHORE.release()
+        service._DOWNLOAD_SEMAPHORE.release()
+
+    asyncio.run(run_test())

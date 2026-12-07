@@ -200,7 +200,11 @@
                 </div>
 
                 <button type="button" class="download-button" id="downloadBtn">
-                    <span>⇩</span> Download Media
+                    <span class="download-progress-fill" id="downloadProgressFill" aria-hidden="true"></span>
+                    <span class="download-button-content">
+                        <span class="download-button-icon" id="downloadBtnIcon" aria-hidden="true">⇩</span>
+                        <span class="download-button-label" id="downloadBtnLabel">Download</span>
+                    </span>
                 </button>
 
                 <p class="download-note">ⓘ Your download will start automatically.</p>
